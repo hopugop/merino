@@ -9,9 +9,12 @@
 # looks dead after reimage" incident described in UPGRADE_WEST_RUNBOOK.md.
 #
 # Usage:
-#   scp AGENTS/collect-upgrade-baseline.sh hopugop-com:/tmp/
-#   ssh hopugop-com 'bash /tmp/collect-upgrade-baseline.sh'
+#   scp AGENTS/collect-upgrade-baseline.sh hopugop-com:/home/gui/upgrade-baseline/
+#   ssh hopugop-com 'bash /home/gui/upgrade-baseline/collect-upgrade-baseline.sh'
 #   scp -r hopugop-com:/home/gui/upgrade-baseline ./ansible/baselines/
+#
+# Keep copies in gui's home (or off-host) — NOT /tmp: an upgrade/reboot or a
+# re-image can wipe /tmp (tmpfs or filesystem cleanup).
 #
 # Nothing here mutates the host; it only reads and archives.
 

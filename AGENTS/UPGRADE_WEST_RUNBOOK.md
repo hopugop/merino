@@ -56,8 +56,11 @@ netplan `eth0` block (backup kept at `/etc/netplan/99-virt-eth0.yaml.bak-2026-09
    locked/unlocked once during this incident.)
 2. **Collect the baseline** (read-only, ~1 min):
    ```bash
-   scp AGENTS/collect-upgrade-baseline.sh hopugop-com:/tmp/
-   ssh hopugop-com 'bash /tmp/collect-upgrade-baseline.sh'   # no sudo needed
+   # stage the collector into gui's home (NOT /tmp — it may be wiped by the
+   # upgrade); it is already staged at /home/gui/upgrade-baseline/ if you
+   # accepted the 2026-10-06 snapshot.
+   scp AGENTS/collect-upgrade-baseline.sh hopugop-com:/home/gui/upgrade-baseline/
+   ssh hopugop-com 'bash /home/gui/upgrade-baseline/collect-upgrade-baseline.sh'
    scp -r hopugop-com:/home/gui/upgrade-baseline ./ansible/baselines/
    ```
    The tarball includes: network manager type + configs (ifupdown/netplan/NM),
@@ -180,7 +183,9 @@ Work in this order. Most steps wrap the two scripts.
    curl -sS -x socks5h://100.67.150.79:1080 -o /dev/null -w '%{http_code}\n' https://hugh.cdn.rumble.cloud/...
    ```
 8. **Re-run the baseline collector** → produces the post-upgrade snapshot; keep
-   both side by side for the record.
+   both side by side for the record. The collector + guard scripts are staged on
+   the node at `/home/gui/upgrade-baseline/` (and mirrored in this repo), so you
+   can run them right after the upgrade without re-uploading.
 
 ## Files
 

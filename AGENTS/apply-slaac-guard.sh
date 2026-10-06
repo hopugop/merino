@@ -7,6 +7,10 @@
 # The guard is: never let eth0 autoconfigure IPv6. Keep only addresses the
 # fabric/static config assigns. Idempotent; run as a sudo-capable user.
 #
+# The guard is idempotent; run as a sudo-capable user. A copy is staged on the
+# node at /home/gui/upgrade-baseline/apply-slaac-guard.sh so it survives the
+# reboot and can be run before re-uploading anything (keep this repo copy too).
+#
 # Usage:  sudo bash apply-slaac-guard.sh [--apply]
 #
 # Default is --dry-run: print what WOULD change and exit. Pass --apply to
