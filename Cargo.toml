@@ -25,6 +25,7 @@ serde = "1.0.229"
 serde_derive = "1.0.229"
 serde_json = "1.0.147"
 snafu = "0.9.2"
+toml = "1"
 thiserror = "2.0.20"
 # Only what the proxy actually uses: the actix multi-thread runtime, TCP/UDP
 # sockets, the AsyncRead/Write helpers, the handshake and connect timeouts, the

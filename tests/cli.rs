@@ -117,6 +117,89 @@ async fn terminate(child: &mut Child) {
     stop_with(child, "TERM").await;
 }
 
+/// Send a signal without waiting for the child to exit.
+async fn send_signal(child: &Child, signal: &str) {
+    let pid = child
+        .id()
+        .expect("child should still be running")
+        .to_string();
+    let flag = format!("-{signal}");
+    let signalled = Command::new("kill")
+        .args([&flag, &pid])
+        .status()
+        .await
+        .expect("failed to signal merino");
+    assert!(signalled.success(), "kill {flag} failed");
+}
+
+/// Attempt a USERPASS authentication, returning true when accepted.
+async fn userpass_accepted(addr: SocketAddr, user: &str, pass: &str) -> bool {
+    let Ok(Ok(mut stream)) = timeout(START_TIMEOUT, tokio::net::TcpStream::connect(addr)).await
+    else {
+        return false;
+    };
+    if stream.write_all(&[0x05, 0x01, 0x02]).await.is_err() {
+        return false;
+    }
+    let mut resp = [0u8; 2];
+    if stream.read_exact(&mut resp).await.is_err() || resp != [0x05, 0x02] {
+        return false;
+    }
+    let mut frame = vec![0x01, user.len() as u8];
+    frame.extend_from_slice(user.as_bytes());
+    frame.push(pass.len() as u8);
+    frame.extend_from_slice(pass.as_bytes());
+    if stream.write_all(&frame).await.is_err() {
+        return false;
+    }
+    let mut status = [0u8; 2];
+    if stream.read_exact(&mut status).await.is_err() {
+        return false;
+    }
+    status == [0x01, 0x00]
+}
+
+/// Spawn a local TCP echo server returning its address.
+async fn spawn_tcp_echo() -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                loop {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if sock.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// Open a no-auth CONNECT tunnel through the proxy to `target`.
+async fn open_relay(proxy: SocketAddr, target: SocketAddr) -> tokio::net::TcpStream {
+    let mut stream = tokio::net::TcpStream::connect(proxy).await.unwrap();
+    stream.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut resp = [0u8; 2];
+    stream.read_exact(&mut resp).await.unwrap();
+    assert_eq!(resp, [0x05, 0x00]);
+
+    let mut req = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+    req.extend_from_slice(&target.port().to_be_bytes());
+    stream.write_all(&req).await.unwrap();
+    let mut reply = [0u8; 10];
+    stream.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[1], 0x00, "CONNECT failed");
+    stream
+}
+
 #[tokio::test]
 async fn version_and_help_succeed() {
     let out = Command::new(BIN).arg("--version").output().await.unwrap();
@@ -413,4 +496,114 @@ async fn stats_web_service_requires_the_configured_token() {
     );
 
     terminate(&mut child).await;
+}
+
+#[tokio::test]
+async fn shutdown_drains_in_flight_connection_before_exiting() {
+    let echo = spawn_tcp_echo().await;
+    let mut child = spawn(&["--port", "0", "--no-auth", "--shutdown-grace", "5"], None);
+    let (addr, _lines) = wait_until_listening(&mut child).await;
+
+    let mut relay = open_relay(addr, echo).await;
+    relay.write_all(b"one").await.unwrap();
+    let mut buf = [0u8; 16];
+    relay.read_exact(&mut buf[..3]).await.unwrap();
+    assert_eq!(&buf[..3], b"one");
+
+    send_signal(&child, "TERM").await;
+    // The process must keep running while the connection is still open.
+    sleep(Duration::from_millis(300)).await;
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "server should still be draining the active connection"
+    );
+
+    // The drained connection keeps relaying until the client closes it.
+    relay.write_all(b"two").await.unwrap();
+    relay.read_exact(&mut buf[..3]).await.unwrap();
+    assert_eq!(&buf[..3], b"two");
+
+    drop(relay);
+    let status = timeout(START_TIMEOUT, child.wait())
+        .await
+        .expect("merino did not exit after draining")
+        .unwrap();
+    assert!(status.success(), "graceful drain should exit cleanly");
+}
+
+#[tokio::test]
+async fn shutdown_grace_period_expires_with_active_connection() {
+    let echo = spawn_tcp_echo().await;
+    let mut child = spawn(&["--port", "0", "--no-auth", "--shutdown-grace", "1"], None);
+    let (addr, _lines) = wait_until_listening(&mut child).await;
+
+    let _relay = open_relay(addr, echo).await;
+    send_signal(&child, "TERM").await;
+
+    let started = tokio::time::Instant::now();
+    let status = timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("merino should stop after the grace period")
+        .unwrap();
+    assert!(status.success(), "forced stop should still exit cleanly");
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "exited before the grace period elapsed"
+    );
+}
+
+#[tokio::test]
+async fn signal_hup_reloads_users_file() {
+    let path = write_users_file("reload", 0o600);
+    let mut child = spawn(
+        &["--port", "0", "--users", path.to_str().unwrap()],
+        Some("merino=info"),
+    );
+    let (addr, _lines) = wait_until_listening(&mut child).await;
+
+    assert!(
+        userpass_accepted(addr, "alice", "secret").await,
+        "initial user should authenticate"
+    );
+
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&path, "username,password\nbob,hunter2\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    send_signal(&child, "HUP").await;
+
+    let deadline = tokio::time::Instant::now() + START_TIMEOUT;
+    let mut reloaded = false;
+    while tokio::time::Instant::now() < deadline {
+        if userpass_accepted(addr, "bob", "hunter2").await {
+            reloaded = true;
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert!(reloaded, "reloaded user should authenticate after SIGHUP");
+    assert!(
+        !userpass_accepted(addr, "alice", "secret").await,
+        "removed user must no longer authenticate"
+    );
+
+    terminate(&mut child).await;
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn config_file_starts_the_server() {
+    let path = std::env::temp_dir().join(format!(
+        "merino-cli-test-{}-config.toml",
+        std::process::id()
+    ));
+    std::fs::write(&path, "port = 0\nno_auth = true\nshutdown_grace = 1\n").unwrap();
+
+    let mut child = spawn(&["--config", path.to_str().unwrap()], None);
+    let (addr, _lines) = wait_until_listening(&mut child).await;
+    greet_noauth(addr).await;
+    terminate(&mut child).await;
+
+    let _ = std::fs::remove_file(&path);
 }

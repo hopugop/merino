@@ -212,6 +212,14 @@ impl Stats {
         *errors.entry(code).or_insert(0) += 1;
     }
 
+    /// Number of connections currently being handled by the proxy.
+    ///
+    /// Used by graceful shutdown to decide when the last in-flight connection
+    /// has finished.
+    pub fn active_connections(&self) -> usize {
+        self.active.load(Ordering::Relaxed)
+    }
+
     /// Register a client connection and return a guard that frees it on drop.
     pub fn begin_client(
         self: &Arc<Self>,

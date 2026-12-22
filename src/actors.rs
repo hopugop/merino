@@ -6,11 +6,13 @@ use std::time::Duration;
 use actix::fut;
 use actix::prelude::*;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+
+use crate::ShutdownHandle;
 
 use crate::{
     DEFAULT_MAX_CONNECTIONS, DnsCache, IpSlot, PerIpLimiter, SOCKClient, ServerContext, Stats,
-    User, accept_loop, bind_all, run_client,
+    User, UserStore, accept_loop, bind_all, run_client,
 };
 
 /// One actor per accepted TCP connection.
@@ -85,7 +87,7 @@ impl Actor for SocksConnection {
 pub struct SocksServer {
     listeners: Vec<TcpListener>,
     bound_addrs: Vec<SocketAddr>,
-    users: Arc<Vec<User>>,
+    users: UserStore,
     auth_methods: Arc<Vec<u8>>,
     timeout: Option<Duration>,
     max_connections: usize,
@@ -95,6 +97,8 @@ pub struct SocksServer {
     per_ip: Option<Arc<PerIpLimiter>>,
     /// Always-on statistics shared with the web service and each connection.
     stats: Arc<Stats>,
+    shutdown: ShutdownHandle,
+    shutdown_rx: watch::Receiver<bool>,
 }
 
 impl SocksServer {
@@ -112,17 +116,33 @@ impl SocksServer {
             .iter()
             .map(TcpListener::local_addr)
             .collect::<io::Result<Vec<_>>>()?;
+        let (shutdown, shutdown_rx) = ShutdownHandle::new();
         Ok(Self {
             listeners,
             bound_addrs,
             auth_methods: Arc::new(auth_methods),
-            users: Arc::new(users),
+            users: UserStore::new(users),
             timeout,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             dns_cache: None,
             per_ip: None,
             stats: Arc::new(Stats::new()),
+            shutdown,
+            shutdown_rx,
         })
+    }
+
+    /// Handle that can stop this server from accepting new connections.
+    ///
+    /// Connections already accepted keep running so a caller can give them a
+    /// grace period to finish before stopping the runtime.
+    pub fn shutdown_handle(&self) -> ShutdownHandle {
+        self.shutdown.clone()
+    }
+
+    /// Credential store shared with this server, for runtime reloads.
+    pub fn users_handle(&self) -> UserStore {
+        self.users.clone()
     }
 
     /// Share `stats` with the server and every connection it accepts.
@@ -185,6 +205,7 @@ impl Actor for SocksServer {
             dns_cache: self.dns_cache.clone(),
             per_ip: self.per_ip.clone(),
             stats: self.stats.clone(),
+            shutdown: self.shutdown_rx.clone(),
         };
 
         for listener in std::mem::take(&mut self.listeners) {

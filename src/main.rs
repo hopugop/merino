@@ -13,6 +13,7 @@ extern crate log;
 use actix::Actor;
 use clap::{ArgGroup, Parser};
 use merino::*;
+use serde_derive::Deserialize;
 use std::env;
 use std::error::Error;
 use std::io;
@@ -20,7 +21,9 @@ use std::net::ToSocketAddrs;
 use std::os::unix::prelude::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const DEFAULT_SHUTDOWN_GRACE_SECS: u64 = merino::DEFAULT_SHUTDOWN_GRACE.as_secs();
 
 /// Logo to be printed at when merino is run
 const LOGO: &str = r"
@@ -43,13 +46,13 @@ const LOGO: &str = r"
         .args(["verbosity", "quiet"]),
 ))]
 struct Opt {
-    #[arg(short, long, default_value_t = 1080)]
+    #[arg(short, long)]
     /// Set port to listen on
-    port: u16,
+    port: Option<u16>,
 
-    #[arg(short, long, default_value = "127.0.0.1")]
+    #[arg(short, long)]
     /// Set ip to listen on
-    ip: String,
+    ip: Option<String>,
 
     #[arg(long)]
     /// Allow insecure configuration
@@ -64,22 +67,22 @@ struct Opt {
     users: Option<PathBuf>,
 
     /// Maximum number of simultaneous client connections
-    #[arg(long, default_value_t = merino::DEFAULT_MAX_CONNECTIONS)]
-    max_connections: usize,
+    #[arg(long)]
+    max_connections: Option<usize>,
 
     /// Cache successfully resolved domain names for this many seconds.
     /// 0 (the default) disables the cache, keeping a fresh lookup per request.
-    #[arg(long, value_name = "SECONDS", default_value_t = 0)]
-    dns_cache_ttl: u64,
+    #[arg(long, value_name = "SECONDS")]
+    dns_cache_ttl: Option<u64>,
 
     /// Cap simultaneous connections from one source IP. 0 (the default)
     /// leaves one host able to occupy every --max-connections slot.
-    #[arg(long, value_name = "N", default_value_t = 0)]
-    max_connections_per_ip: usize,
+    #[arg(long, value_name = "N")]
+    max_connections_per_ip: Option<usize>,
 
     /// Maximum number of names held in the DNS cache
-    #[arg(long, value_name = "ENTRIES", default_value_t = merino::DEFAULT_DNS_CACHE_ENTRIES)]
-    dns_cache_entries: usize,
+    #[arg(long, value_name = "ENTRIES")]
+    dns_cache_entries: Option<usize>,
 
     /// Serve real-time statistics over HTTP (off by default).
     /// Example: 127.0.0.1:9090. A hostname (e.g. a Tailscale DNS name) is
@@ -97,9 +100,135 @@ struct Opt {
     #[arg(short, action = clap::ArgAction::Count)]
     verbosity: u8,
 
+    /// Seconds to let active connections finish after SIGINT/SIGTERM
+    /// before stopping anyway.
+    #[arg(long, value_name = "SECONDS")]
+    shutdown_grace: Option<u64>,
+
     /// Do not output any logs (even errors!). Overrides `RUST_LOG`
     #[arg(short)]
     quiet: bool,
+
+    /// Load defaults from a TOML configuration file.
+    /// Explicit command-line flags take precedence over the file.
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
+}
+
+/// Values accepted from the `--config` TOML file.
+///
+/// Every field is optional and mirrors the matching CLI flag; unknown keys are
+/// rejected so a typo in the file fails startup instead of being ignored.
+#[derive(Deserialize, Debug, Default)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    port: Option<u16>,
+    ip: Option<String>,
+    allow_insecure: Option<bool>,
+    no_auth: Option<bool>,
+    users: Option<PathBuf>,
+    max_connections: Option<usize>,
+    dns_cache_ttl: Option<u64>,
+    max_connections_per_ip: Option<usize>,
+    dns_cache_entries: Option<usize>,
+    stats_addr: Option<String>,
+    stats_token: Option<String>,
+    verbosity: Option<u8>,
+    quiet: Option<bool>,
+    shutdown_grace: Option<u64>,
+}
+
+/// Fully resolved runtime configuration (CLI flags over config file over
+/// built-in defaults).
+#[derive(Debug, PartialEq)]
+struct Settings {
+    port: u16,
+    ip: String,
+    allow_insecure: bool,
+    no_auth: bool,
+    users: Option<PathBuf>,
+    max_connections: usize,
+    dns_cache_ttl: u64,
+    max_connections_per_ip: usize,
+    dns_cache_entries: usize,
+    stats_addr: Option<String>,
+    stats_token: Option<String>,
+    verbosity: u8,
+    quiet: bool,
+    shutdown_grace: u64,
+}
+
+/// Parse a TOML configuration file.
+fn load_config(path: &Path) -> Result<FileConfig, Box<dyn Error>> {
+    let text = std::fs::read_to_string(path)?;
+    toml::from_str(&text).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Invalid config file {:?}: {e}", path),
+        )
+        .into()
+    })
+}
+
+/// Resolve CLI flags over the optional config file over built-in defaults.
+fn merge_settings(opt: Opt) -> Result<Settings, Box<dyn Error>> {
+    let file = match opt.config.as_deref() {
+        Some(path) => load_config(path)?,
+        None => FileConfig::default(),
+    };
+
+    let settings = Settings {
+        port: opt.port.or(file.port).unwrap_or(1080),
+        ip: opt
+            .ip
+            .or(file.ip)
+            .unwrap_or_else(|| "127.0.0.1".to_string()),
+        allow_insecure: opt.allow_insecure || file.allow_insecure.unwrap_or(false),
+        no_auth: opt.no_auth || file.no_auth.unwrap_or(false),
+        users: opt.users.or(file.users),
+        max_connections: opt
+            .max_connections
+            .or(file.max_connections)
+            .unwrap_or(merino::DEFAULT_MAX_CONNECTIONS),
+        dns_cache_ttl: opt.dns_cache_ttl.or(file.dns_cache_ttl).unwrap_or(0),
+        max_connections_per_ip: opt
+            .max_connections_per_ip
+            .or(file.max_connections_per_ip)
+            .unwrap_or(0),
+        dns_cache_entries: opt
+            .dns_cache_entries
+            .or(file.dns_cache_entries)
+            .unwrap_or(merino::DEFAULT_DNS_CACHE_ENTRIES),
+        stats_addr: opt.stats_addr.or(file.stats_addr),
+        stats_token: opt.stats_token.or(file.stats_token),
+        verbosity: if opt.verbosity != 0 {
+            opt.verbosity
+        } else {
+            file.verbosity.unwrap_or(0)
+        },
+        quiet: opt.quiet || file.quiet.unwrap_or(false),
+        shutdown_grace: opt
+            .shutdown_grace
+            .or(file.shutdown_grace)
+            .unwrap_or(DEFAULT_SHUTDOWN_GRACE_SECS),
+    };
+
+    if settings.no_auth && settings.users.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--no-auth and --users are mutually exclusive",
+        )
+        .into());
+    }
+    if settings.quiet && settings.verbosity != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "-q/--quiet and -v/--verbosity are mutually exclusive",
+        )
+        .into());
+    }
+
+    Ok(settings)
 }
 
 /// Map the `-v`/`-vv` verbosity flags to a `RUST_LOG` filter.
@@ -190,10 +319,57 @@ fn resolve_stats_addr(addr: &str) -> Result<std::net::SocketAddr, Box<dyn Error>
         .map_err(Into::into)
 }
 
+/// Wait for SIGINT (Ctrl+C) or, on Unix, SIGTERM.
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Wait for in-flight connections to finish, up to `grace`.
+///
+/// The accept loops have already been asked to stop by the time this runs, so
+/// the only remaining work is to watch the active-connection count drop to
+/// zero. When the grace period elapses with connections still open, the caller
+/// stops the runtime anyway.
+async fn drain_connections(stats: &Stats, grace: Duration) {
+    let deadline = Instant::now() + grace;
+    loop {
+        let active = stats.active_connections();
+        if active == 0 {
+            info!("All connections drained");
+            return;
+        }
+        if Instant::now() >= deadline {
+            warn!(
+                "Shutdown grace period elapsed with {} active connection(s); stopping anyway",
+                active
+            );
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     println!("{}", LOGO);
 
-    let opt = Opt::parse();
+    let opt = merge_settings(Opt::parse())?;
 
     // Setup logging
     let log_env = env::var("RUST_LOG");
@@ -261,6 +437,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let stats = Arc::new(merino::Stats::new());
     stats.note_listeners(server.local_addrs());
     server.set_stats(stats.clone());
+    let shutdown = server.shutdown_handle();
+    let users_handle = server.users_handle();
+    let grace = Duration::from_secs(opt.shutdown_grace);
+    let users_file = opt.users.clone();
+    let allow_insecure = opt.allow_insecure;
     if opt.dns_cache_ttl > 0 {
         server.set_dns_cache(
             Duration::from_secs(opt.dns_cache_ttl),
@@ -294,20 +475,36 @@ fn main() -> Result<(), Box<dyn Error>> {
             });
         }
 
-        actix::spawn(async move {
-            let _ = tokio::signal::ctrl_c().await;
-            info!("Shutdown signal received, stopping accept loops");
-            actix::System::current().stop();
-        });
         #[cfg(unix)]
+        if let Some(path) = users_file {
+            actix::spawn(async move {
+                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+                    Ok(mut hup) => loop {
+                        if hup.recv().await.is_none() {
+                            break;
+                        }
+                        match load_users(&path, allow_insecure) {
+                            Ok(users) => {
+                                let count = users_handle.replace(users);
+                                info!("Reloaded {} user(s) from {:?}", count, path);
+                            }
+                            Err(e) => warn!(
+                                "Failed to reload users from {:?}: {}; keeping previous list",
+                                path, e
+                            ),
+                        }
+                    },
+                    Err(e) => warn!("Failed to install SIGHUP handler: {}", e),
+                }
+            });
+        }
+
         actix::spawn(async move {
-            if let Ok(mut signal) =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                && signal.recv().await.is_some()
-            {
-                info!("Shutdown signal received, stopping accept loops");
-                actix::System::current().stop();
-            }
+            wait_for_shutdown_signal().await;
+            info!("Shutdown signal received, stopping accept loops");
+            shutdown.shutdown();
+            drain_connections(&stats, grace).await;
+            actix::System::current().stop();
         });
         Ok(())
     })?;
@@ -336,15 +533,25 @@ mod tests {
         path
     }
 
+    fn merged(args: &[&str]) -> Settings {
+        merge_settings(Opt::try_parse_from(args).unwrap()).unwrap()
+    }
+
     #[test]
     fn defaults_when_no_auth() {
-        let opt = Opt::try_parse_from(["merino", "--no-auth"]).unwrap();
+        let opt = merged(&["merino", "--no-auth"]);
         assert_eq!(opt.port, 1080);
         assert_eq!(opt.ip, "127.0.0.1");
         assert!(opt.no_auth);
         assert!(!opt.allow_insecure);
         assert_eq!(opt.max_connections, merino::DEFAULT_MAX_CONNECTIONS);
+        assert_eq!(opt.dns_cache_ttl, 0);
+        assert_eq!(opt.max_connections_per_ip, 0);
+        assert_eq!(opt.dns_cache_entries, merino::DEFAULT_DNS_CACHE_ENTRIES);
         assert!(opt.users.is_none());
+        assert!(opt.stats_addr.is_none());
+        assert_eq!(opt.verbosity, 0);
+        assert!(!opt.quiet);
     }
 
     #[test]
@@ -359,7 +566,7 @@ mod tests {
 
     #[test]
     fn parses_full_configuration() {
-        let opt = Opt::try_parse_from([
+        let opt = merged(&[
             "merino",
             "--ip",
             "0.0.0.0",
@@ -371,14 +578,109 @@ mod tests {
             "--max-connections",
             "7",
             "-vv",
-        ])
-        .unwrap();
+        ]);
         assert_eq!(opt.ip, "0.0.0.0");
         assert_eq!(opt.port, 9000);
         assert_eq!(opt.max_connections, 7);
         assert_eq!(opt.verbosity, 2);
         assert!(opt.allow_insecure);
         assert_eq!(opt.users.as_deref(), Some(Path::new("u.csv")));
+    }
+
+    #[test]
+    fn config_file_sets_defaults_and_cli_overrides() {
+        let path =
+            std::env::temp_dir().join(format!("merino-test-{}-config.toml", std::process::id()));
+        std::fs::write(
+            &path,
+            "port = 9000\nip = \"0.0.0.0\"\nno_auth = true\nmax_connections = 42\n\
+             dns_cache_ttl = 30\ndns_cache_entries = 99\nshutdown_grace = 3\n\
+             stats_addr = \"127.0.0.1:9090\"\nverbosity = 1\n",
+        )
+        .unwrap();
+
+        let config = path.to_str().unwrap();
+        let settings = merged(&["merino", "--config", config]);
+        assert_eq!(settings.port, 9000);
+        assert_eq!(settings.ip, "0.0.0.0");
+        assert!(settings.no_auth);
+        assert_eq!(settings.max_connections, 42);
+        assert_eq!(settings.dns_cache_ttl, 30);
+        assert_eq!(settings.dns_cache_entries, 99);
+        assert_eq!(settings.shutdown_grace, 3);
+        assert_eq!(settings.stats_addr.as_deref(), Some("127.0.0.1:9090"));
+        assert_eq!(settings.verbosity, 1);
+
+        // Explicit flags win over the file.
+        let settings = merged(&[
+            "merino",
+            "--config",
+            config,
+            "--port",
+            "1234",
+            "--max-connections",
+            "5",
+            "-vv",
+        ]);
+        assert_eq!(settings.port, 1234);
+        assert_eq!(settings.max_connections, 5);
+        assert_eq!(settings.verbosity, 2);
+        assert_eq!(settings.ip, "0.0.0.0");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn config_file_rejects_unknown_keys() {
+        let path = std::env::temp_dir().join(format!(
+            "merino-test-{}-bad-config.toml",
+            std::process::id()
+        ));
+        std::fs::write(&path, "porrt = 9000\n").unwrap();
+        let err = merge_settings(
+            Opt::try_parse_from(["merino", "--config", path.to_str().unwrap()]).unwrap(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Invalid config file"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn config_file_conflicts_are_rejected_after_merge() {
+        let path = std::env::temp_dir().join(format!(
+            "merino-test-{}-conflict-config.toml",
+            std::process::id()
+        ));
+        // File enables no_auth while the CLI asks for a users file.
+        std::fs::write(&path, "no_auth = true\n").unwrap();
+        let err = merge_settings(
+            Opt::try_parse_from([
+                "merino",
+                "--config",
+                path.to_str().unwrap(),
+                "--users",
+                "u.csv",
+            ])
+            .unwrap(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("mutually exclusive"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn config_file_quiet_and_verbosity_conflict() {
+        let path = std::env::temp_dir().join(format!(
+            "merino-test-{}-log-config.toml",
+            std::process::id()
+        ));
+        std::fs::write(&path, "quiet = true\nverbosity = 2\n").unwrap();
+        let err = merge_settings(
+            Opt::try_parse_from(["merino", "--config", path.to_str().unwrap()]).unwrap(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("mutually exclusive"));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -476,6 +778,35 @@ mod tests {
         let path = write_temp_csv("empty", "username,password\n", 0o600);
         assert!(load_users(&path, false).is_err());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn drain_returns_immediately_with_no_active_connections() {
+        let stats = Arc::new(Stats::new());
+        let started = Instant::now();
+        drain_connections(&stats, Duration::from_secs(5)).await;
+        assert!(started.elapsed() < Duration::from_millis(200));
+    }
+
+    #[tokio::test]
+    async fn drain_waits_for_active_connection_up_to_grace() {
+        let stats = Arc::new(Stats::new());
+        let guard = stats.begin_client("127.0.0.1:1".parse().unwrap(), None);
+        let started = Instant::now();
+        drain_connections(&stats, Duration::from_millis(100)).await;
+        assert!(started.elapsed() >= Duration::from_millis(90));
+        assert_eq!(stats.active_connections(), 1);
+        drop(guard);
+
+        let started = Instant::now();
+        drain_connections(&stats, Duration::from_secs(5)).await;
+        assert!(started.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn shutdown_grace_flag_defaults() {
+        let opt = merged(&["merino", "--no-auth"]);
+        assert_eq!(opt.shutdown_grace, merino::DEFAULT_SHUTDOWN_GRACE.as_secs());
     }
 
     #[test]

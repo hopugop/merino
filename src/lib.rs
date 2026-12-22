@@ -20,12 +20,12 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket, lookup_host};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
@@ -81,6 +81,10 @@ const MAX_UDP_DESTINATIONS: usize = 64;
 /// unbounded number of tasks/actors.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
 
+/// Default time active connections are given to finish after a shutdown
+/// signal stops the accept loops.
+pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+
 /// Default time budget for the whole SOCKS5 handshake (greeting + auth) before
 /// the server gives up on a slow or stalled client. Protects against
 /// slowloris-style connections that trickle bytes to hold a task open.
@@ -99,6 +103,74 @@ impl User {
             username: username.into(),
             password: password.into(),
         }
+    }
+}
+
+/// A credential list that can be swapped while the server is running.
+///
+/// The accept loop takes a snapshot per connection, so a reload (for example
+/// on `SIGHUP`) applies to every connection accepted afterwards without
+/// disturbing handshakes already in progress or requiring a restart.
+#[derive(Clone)]
+pub struct UserStore {
+    inner: Arc<RwLock<UserSnapshot>>,
+}
+
+struct UserSnapshot {
+    users: Arc<Vec<User>>,
+    credential_width: usize,
+}
+
+impl UserStore {
+    /// Build a store seeded with `users`.
+    pub fn new(users: Vec<User>) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(UserSnapshot {
+                credential_width: credential_width(&users),
+                users: Arc::new(users),
+            })),
+        }
+    }
+
+    /// Snapshot the current credential list and its comparison width.
+    pub fn snapshot(&self) -> (Arc<Vec<User>>, usize) {
+        let guard = match self.inner.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        (Arc::clone(&guard.users), guard.credential_width)
+    }
+
+    /// Replace the credential list atomically, returning the new user count.
+    ///
+    /// Connections already in their handshake keep the snapshot they started
+    /// with; every connection accepted afterwards sees the new list.
+    pub fn replace(&self, users: Vec<User>) -> usize {
+        let width = credential_width(&users);
+        let count = users.len();
+        let mut guard = match self.inner.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = UserSnapshot {
+            users: Arc::new(users),
+            credential_width: width,
+        };
+        count
+    }
+
+    /// Number of users currently configured.
+    pub fn len(&self) -> usize {
+        let guard = match self.inner.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.users.len()
+    }
+
+    /// Whether the credential list is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
@@ -360,9 +432,36 @@ fn bind_listener(addr: &SocketAddr) -> io::Result<TcpListener> {
     TcpListener::from_std(listener)
 }
 
+/// Handle that asks a running server to stop accepting new connections.
+///
+/// Cloning it is cheap. [`ShutdownHandle::shutdown`] is idempotent and wakes
+/// every accept loop so its listener is closed immediately; connections that
+/// were already accepted are left alone to finish on their own.
+#[derive(Clone)]
+pub struct ShutdownHandle {
+    tx: watch::Sender<bool>,
+}
+
+impl ShutdownHandle {
+    pub(crate) fn new() -> (Self, watch::Receiver<bool>) {
+        let (tx, rx) = watch::channel(false);
+        (Self { tx }, rx)
+    }
+
+    /// Ask all accept loops to stop taking new connections.
+    pub fn shutdown(&self) {
+        let _ = self.tx.send_replace(true);
+    }
+
+    /// Whether shutdown has already been requested.
+    pub fn is_shutdown(&self) -> bool {
+        *self.tx.borrow()
+    }
+}
+
 pub struct Merino {
     listeners: Vec<TcpListener>,
-    users: Arc<Vec<User>>,
+    users: UserStore,
     auth_methods: Arc<Vec<u8>>,
     // Timeout for connections
     timeout: Option<Duration>,
@@ -373,6 +472,8 @@ pub struct Merino {
     per_ip: Option<Arc<PerIpLimiter>>,
     /// Always-on statistics shared with the web service and each connection.
     stats: Arc<Stats>,
+    shutdown: ShutdownHandle,
+    shutdown_rx: watch::Receiver<bool>,
 }
 
 impl Merino {
@@ -384,16 +485,29 @@ impl Merino {
         users: Vec<User>,
         timeout: Option<Duration>,
     ) -> io::Result<Self> {
+        let (shutdown, shutdown_rx) = ShutdownHandle::new();
         Ok(Merino {
             listeners: bind_all(ip, port).await?,
             auth_methods: Arc::new(auth_methods),
-            users: Arc::new(users),
+            users: UserStore::new(users),
             timeout,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             dns_cache: None,
             per_ip: None,
             stats: Arc::new(Stats::new()),
+            shutdown,
+            shutdown_rx,
         })
+    }
+
+    /// Handle that can stop this server from accepting new connections.
+    pub fn shutdown_handle(&self) -> ShutdownHandle {
+        self.shutdown.clone()
+    }
+
+    /// Credential store shared with this server, for runtime reloads.
+    pub fn users_handle(&self) -> UserStore {
+        self.users.clone()
     }
 
     /// Share `stats` with the server and every connection it accepts.
@@ -464,6 +578,7 @@ impl Merino {
             dns_cache: self.dns_cache.clone(),
             per_ip: self.per_ip.clone(),
             stats: self.stats.clone(),
+            shutdown: self.shutdown_rx.clone(),
         };
         for listener in listeners {
             let semaphore = semaphore.clone();
@@ -560,12 +675,13 @@ fn lock_counts(
 /// Everything the accept loop needs that every connection shares.
 #[derive(Clone)]
 pub(crate) struct ServerContext {
-    users: Arc<Vec<User>>,
+    users: UserStore,
     auth_methods: Arc<Vec<u8>>,
     timeout: Option<Duration>,
     dns_cache: Option<Arc<DnsCache>>,
     per_ip: Option<Arc<PerIpLimiter>>,
     stats: Arc<Stats>,
+    shutdown: watch::Receiver<bool>,
 }
 
 /// Accept loop shared by both backends.
@@ -589,18 +705,28 @@ pub(crate) async fn accept_loop<F>(
         + Send
         + 'static,
 {
-    // One scan for the whole server: the comparison width only changes when the
-    // credential list does.
-    let credential_width = credential_width(&ctx.users);
+    let mut shutdown = ctx.shutdown.clone();
 
     loop {
-        let permit = match semaphore.clone().acquire_owned().await {
-            Ok(permit) => permit,
-            // The semaphore is never closed; treat it as a stop signal anyway.
-            Err(_) => break,
+        if *shutdown.borrow() {
+            break;
+        }
+        let permit = tokio::select! {
+            biased;
+            _ = shutdown.changed() => break,
+            permit = semaphore.clone().acquire_owned() => match permit {
+                Ok(permit) => permit,
+                // The semaphore is never closed; treat it as a stop signal anyway.
+                Err(_) => break,
+            },
         };
 
-        match listener.accept().await {
+        let accepted = tokio::select! {
+            biased;
+            _ = shutdown.changed() => Err(io::Error::other("shutdown requested")),
+            result = listener.accept() => result,
+        };
+        match accepted {
             Ok((stream, client_addr)) => {
                 // Refuse a source that is already at its per-IP limit before
                 // building a client for it. The global permit is released so
@@ -623,9 +749,10 @@ pub(crate) async fn accept_loop<F>(
                 };
 
                 let local_addr = stream.local_addr().ok();
+                let (users, credential_width) = ctx.users.snapshot();
                 let mut client = SOCKClient::with_credential_width(
                     stream,
-                    ctx.users.clone(),
+                    users,
                     ctx.auth_methods.clone(),
                     ctx.timeout,
                     credential_width,
@@ -640,11 +767,16 @@ pub(crate) async fn accept_loop<F>(
                 on_accept(client, client_addr, permit, ip_slot);
             }
             Err(e) => {
+                if *shutdown.borrow() {
+                    drop(permit);
+                    break;
+                }
                 warn!("Accept error: {:?}", e);
                 drop(permit);
             }
         }
     }
+    info!("Accept loop stopped");
 }
 
 /// Whether an I/O error is just the peer going away rather than a proxy fault.
@@ -2297,6 +2429,25 @@ mod tests {
         );
         // Printable ASCII, spaces included, is passed through untouched.
         assert_eq!(pretty_print_addr(&AddrType::Domain, b"a b~!"), "a b~!");
+    }
+
+    #[test]
+    fn user_store_swaps_credentials_atomically() {
+        let store = UserStore::new(vec![User::new("alice", "secret")]);
+        assert_eq!(store.len(), 1);
+        let (users, width) = store.snapshot();
+        assert_eq!(users.len(), 1);
+        assert_eq!(width, 6);
+
+        let count = store.replace(vec![
+            User::new("bob", "hunter2"),
+            User::new("carol", "passphrase"),
+        ]);
+        assert_eq!(count, 2);
+        let (users, width) = store.snapshot();
+        assert_eq!(users.len(), 2);
+        assert_eq!(users[0].username, "bob");
+        assert_eq!(width, 10);
     }
 
     #[test]
