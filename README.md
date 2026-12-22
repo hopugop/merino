@@ -25,6 +25,7 @@
   - `NoAuth`
   - Username & Password
   - `GSSAPI` Coming Soon!
+- `SOCKS4` / `SOCKS4a` `CONNECT` support (when `NoAuth` is enabled)
 
 ## 📦 Installation & 🏃 Usage
 
@@ -59,9 +60,37 @@ cp users.example.csv users.csv && chmod 600 users.csv
 # edit users.csv with real credentials, then start the proxy
 merino --users users.csv
 
+# Reload users.csv without restarting (a bad reload keeps the previous list)
+kill -HUP "$(pgrep merino)"
+
+# Load defaults from a TOML config file; explicit flags override the file
+merino --config merino.toml
+
+# Give active connections 30s to finish after SIGINT/SIGTERM before exiting
+merino --no-auth --shutdown-grace 30
+
 # Display a help menu
 merino --help
 ```
+
+Example `merino.toml` (keys mirror the CLI flags; unknown keys are rejected):
+
+```toml
+ip = "127.0.0.1"
+port = 1080
+no_auth = true
+max_connections = 1024
+dns_cache_ttl = 60
+dns_cache_entries = 512
+stats_addr = "127.0.0.1:9090"
+shutdown_grace = 10
+```
+
+`SOCKS4` and `SOCKS4a` clients can `CONNECT` when `NoAuth` is enabled; a
+USERPASS-only server rejects version-4 requests rather than bypassing
+authentication. On `SIGINT`/`SIGTERM`, merino stops accepting new connections
+immediately and drains in-flight ones for up to `--shutdown-grace` seconds
+(default 10).
 
 OR
 
@@ -160,4 +189,4 @@ for the design.
   - [x] `ASSOCIATE`
 - [x] Benchmarks & Unit tests
 - [x] [Actix](https://github.com/actix-rs/actix) based backend
-- [ ] `SOCKS4`/`SOCKS4a` Support
+- [x] `SOCKS4`/`SOCKS4a` Support

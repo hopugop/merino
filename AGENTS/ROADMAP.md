@@ -25,7 +25,7 @@ Current state (from `README.md` and `src/lib.rs`):
 - `[x]` Benchmarks & unit tests
 - `[x]` Actix-based backend
 - `[x]` Embedded stats web service (item 9)
-- `[ ]` `SOCKS4` / `SOCKS4a` support
+- `[x]` `SOCKS4` / `SOCKS4a` support
 
 ---
 
@@ -261,6 +261,13 @@ removed.
 ---
 
 ## 8. `SOCKS4` / `SOCKS4a` support
+
+**Status: complete.** `parse_request_v4` handles the fixed header, `USERID`
+and SOCKS4a domain; `SOCKClient::negotiate` dispatches on version `0x04` and
+answers with the 8-byte reply format. `CONNECT` is supported (when `NoAuth` is
+enabled — a USERPASS-only server rejects SOCKS4 instead of bypassing auth).
+Covered by unit tests, property tests, the `parse_request_v4` fuzz target and
+integration tests in `tests/socks5.rs`.
 
 **Goal.** Accept version `0x04` clients in addition to SOCKS5.
 
