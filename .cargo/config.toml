@@ -1,0 +1,13 @@
+# Portable CPU baseline for Linux x86-64 builds: x86-64-v2 (SSE4.2, POPCNT,
+# CMPXCHG16B; CPUs from ~2009 onward). This keeps binaries redistributable
+# while still giving LLVM a better target than the original 2003 x86-64.
+#
+# Override per build when needed:
+#   RUSTFLAGS="-C target-cpu=native" cargo build --release    # this machine only
+#   RUSTFLAGS="-C target-cpu=x86-64" cargo build --release    # pre-2009 x86-64
+#   RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release # ~2015+ x86-64
+#
+# The Dockerfile overrides this per release platform (amd64 -> x86-64,
+# amd64/v2 -> x86-64-v2, amd64/v3 -> x86-64-v3) and leaves arm64 generic.
+[target.'cfg(all(target_arch = "x86_64", target_os = "linux"))']
+rustflags = ["-C", "target-cpu=x86-64-v2"]

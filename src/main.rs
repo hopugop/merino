@@ -10,6 +10,13 @@
 #[macro_use]
 extern crate log;
 
+// Proxy connections are short-lived and highly concurrent; mimalloc reduces
+// allocator contention on the multi-threaded accept/relay path compared to
+// glibc/musl malloc. Build with `--no-default-features` for the system one.
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use actix::Actor;
 use clap::{ArgGroup, Parser};
 use merino::*;

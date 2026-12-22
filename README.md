@@ -115,6 +115,22 @@ cargo clippy --all-targets
 cargo llvm-cov --all-targets --html
 ```
 
+### Performance builds
+
+Release builds already use fat LTO, a single codegen unit, `panic = "abort"`
+and `strip = true`. Additional compile-time optimisations:
+
+- **CPU baseline:** `.cargo/config.toml` targets `x86-64-v2` for Linux x86-64
+  (portable to ~2009+ CPUs); the Docker images are built per platform
+  (`amd64`, `amd64/v2`, `amd64/v3`, `arm64`). Override with
+  `RUSTFLAGS="-C target-cpu=native" cargo build --release` for a local build.
+- **Allocator:** the binary uses `mimalloc` by default. Build with
+  `cargo build --release --no-default-features` to compare with the system
+  allocator.
+- **PGO:** `packaging/pgo.sh` builds an instrumented binary, runs a workload
+  (the release tests by default, or a command after `--`), and rebuilds with
+  `-Cprofile-use`. Set `MERINO_TARGET_CPU` to control the CPU baseline.
+
 See [`AGENTS/ROADMAP.md`](AGENTS/ROADMAP.md) for the detailed roadmap,
 [`AGENTS/PLAN.md`](AGENTS/PLAN.md) for the implementation plan, and
 [`AGENTS/HARDENING.md`](AGENTS/HARDENING.md) for the security/hardening plan
