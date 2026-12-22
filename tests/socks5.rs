@@ -277,6 +277,45 @@ async fn udp_associate_drops_fragmented_datagrams() {
 }
 
 #[tokio::test]
+async fn udp_first_datagram_must_come_from_control_connection_host() {
+    let echo = spawn_udp_echo().await;
+    let server = start_no_auth().await;
+    let mut control = connect(server.addr).await;
+
+    assert_eq!(greet(&mut control, &[0x00]).await, 0x00);
+    let reply = send_request_ipv4(&mut control, 0x03, [0, 0, 0, 0], 0).await;
+    assert_eq!(reply[1], 0x00);
+    let (bnd_ip, bnd_port) = parse_bnd(&reply);
+    let relay = SocketAddr::new(bnd_ip.into(), bnd_port);
+
+    // The control connection came from 127.0.0.1; a datagram from another
+    // loopback host must not pin the association.
+    let intruder = UdpSocket::bind("127.0.0.2:0").await.unwrap();
+    intruder
+        .send_to(&udp_packet(echo, b"intruder"), relay)
+        .await
+        .unwrap();
+    let mut buf = [0u8; 128];
+    let quiet = timeout(Duration::from_millis(300), intruder.recv_from(&mut buf)).await;
+    assert!(
+        quiet.is_err(),
+        "another host must not take over an association"
+    );
+
+    // The real client can still bind the association and relay.
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client
+        .send_to(&udp_packet(echo, b"legit"), relay)
+        .await
+        .unwrap();
+    let (n, _) = timeout(IO_TIMEOUT, client.recv_from(&mut buf))
+        .await
+        .expect("udp relay timed out")
+        .unwrap();
+    assert_eq!(&buf[10..n], b"legit");
+}
+
+#[tokio::test]
 async fn unsupported_version_is_rejected() {
     let server = start_no_auth().await;
     let mut stream = connect(server.addr).await;

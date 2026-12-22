@@ -219,3 +219,44 @@ async fn udp_invalid_header_and_unresolvable_destination_are_dropped() {
         .expect("task panicked")
         .unwrap();
 }
+
+#[tokio::test]
+async fn udp_reply_from_uncontacted_source_is_dropped() {
+    let echo = spawn_udp_echo().await;
+    let (mut peer, mut client) = duplex_client(vec![AuthMethods::NoAuth as u8], Vec::new(), None);
+    let task = tokio::spawn(async move { client.init().await });
+
+    let relay_port = start_noauth_and_associate(&mut peer, [0, 0, 0, 0], 0x03).await;
+    let relay: SocketAddr = ([127, 0, 0, 1], relay_port).into();
+
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    sock.send_to(&udp_packet(echo, b"hello"), relay)
+        .await
+        .unwrap();
+    let mut buf = [0u8; 128];
+    let (n, _) = timeout(IO_TIMEOUT, sock.recv_from(&mut buf))
+        .await
+        .expect("udp relay timed out")
+        .unwrap();
+    assert_eq!(&buf[10..n], b"hello");
+
+    // A third socket that the client never sent to must not be able to inject
+    // a datagram into the client's association.
+    let attacker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    attacker
+        .send_to(&udp_packet(echo, b"forged"), relay)
+        .await
+        .unwrap();
+    let quiet = timeout(Duration::from_millis(300), sock.recv_from(&mut buf)).await;
+    assert!(
+        quiet.is_err(),
+        "datagrams from uncontacted sources must be dropped"
+    );
+
+    drop(peer);
+    timeout(IO_TIMEOUT, task)
+        .await
+        .expect("init hung")
+        .expect("task panicked")
+        .unwrap();
+}

@@ -16,7 +16,7 @@ pub mod stats;
 pub use actors::{SocksConnection, SocksServer};
 pub use stats::{Stats, serve_stats};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -64,6 +64,15 @@ const LIVE_RELAY_INTERVAL: Duration = Duration::from_millis(250);
 /// Matches the 8 KiB default `tokio::io::copy_bidirectional` uses, so the
 /// instrumented relay moves the same amount of data per syscall as before.
 const RELAY_BUF_SIZE: usize = 8 * 1024;
+
+/// How many distinct destinations one UDP association remembers.
+///
+/// Replies are only forwarded from destinations the client has actually sent
+/// to, so the proxy cannot be used to inject unsolicited datagrams into a
+/// client's association. Keeping the list bounded prevents a client that walks
+/// the address space from growing per-association memory without limit; the
+/// oldest destination is forgotten once the cap is reached.
+const MAX_UDP_DESTINATIONS: usize = 64;
 
 /// Default maximum number of client connections handled at once.
 ///
@@ -622,6 +631,7 @@ pub(crate) async fn accept_loop<F>(
                     credential_width,
                 );
                 client.set_local_addr(local_addr);
+                client.set_peer_addr(Some(client_addr));
                 client.set_stats(Arc::clone(&ctx.stats));
                 if let Some(cache) = &ctx.dns_cache {
                     client.set_dns_cache(Arc::clone(cache));
@@ -834,6 +844,11 @@ pub struct SOCKClient<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> {
     /// Local address of the client-facing connection, when known. Used as the
     /// interface to bind `BIND` listeners and `UDP ASSOCIATE` sockets on.
     local_addr: Option<SocketAddr>,
+    /// Remote address of the client-facing TCP connection, when known. A UDP
+    /// association is pinned to a datagram source from the same host as the
+    /// control connection, so another host cannot take over an unused relay
+    /// before the real client sends its first datagram.
+    peer_addr: Option<SocketAddr>,
     /// True once the client has been answered during authentication, so the
     /// error path in `run_client` does not write a second reply.
     replied: bool,
@@ -896,6 +911,7 @@ where
             timeout,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             local_addr: None,
+            peer_addr: None,
             replied: false,
             credential_width,
             dns_cache: None,
@@ -920,6 +936,7 @@ where
             timeout,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             local_addr: None,
+            peer_addr: None,
             replied: false,
             credential_width: 0,
             dns_cache: None,
@@ -936,6 +953,14 @@ where
     /// reachable.
     pub fn set_local_addr(&mut self, local_addr: Option<SocketAddr>) {
         self.local_addr = local_addr;
+    }
+
+    /// Record the remote address of the client-facing connection.
+    ///
+    /// Used to pin a UDP association to the host that opened its control
+    /// connection.
+    pub(crate) fn set_peer_addr(&mut self, peer_addr: Option<SocketAddr>) {
+        self.peer_addr = peer_addr;
     }
 
     /// Share the server's positive DNS cache with this connection.
@@ -1358,7 +1383,9 @@ where
             .await?;
 
         let expected_client = expected_ip(&req.addr_type, &req.addr);
+        let control_peer_ip = self.peer_addr.map(|addr| addr.ip());
         let mut client_addr: Option<SocketAddr> = None;
+        let mut destinations: VecDeque<SocketAddr> = VecDeque::new();
         let mut buf = vec![0u8; 65535];
         let mut control = [0u8; 1];
 
@@ -1390,13 +1417,16 @@ where
                     match client_addr {
                         None => {
                             // The first datagram identifies the client, unless
-                            // it contradicts the address the client declared.
-                            if let Some(expected) = expected_client
-                                && expected != src.ip()
-                            {
+                            // it contradicts the address the client declared
+                            // or comes from a different host than the one that
+                            // opened the control connection.
+                            let expected_ok =
+                                expected_client.is_none_or(|expected| expected == src.ip());
+                            let peer_ok = control_peer_ip.is_none_or(|peer| peer == src.ip());
+                            if !expected_ok || !peer_ok {
                                 warn!(
-                                    "UDP datagram from unexpected source {}, expected {}",
-                                    src, expected
+                                    "UDP datagram from unexpected source {}, dropping",
+                                    src
                                 );
                                 continue;
                             }
@@ -1404,7 +1434,17 @@ where
                         }
                         Some(client) if client == src => {}
                         Some(client) => {
-                            // A reply from a remote destination: re-frame it
+                            // Only replies from destinations this client has
+                            // actually sent to are relayed back; anything else
+                            // could be unsolicited injection from another host.
+                            if !destinations.contains(&src) {
+                                debug!(
+                                    "Dropping UDP datagram from uncontacted source {} for {}",
+                                    src, client
+                                );
+                                continue;
+                            }
+                            // A reply from a contacted destination: re-frame it
                             // with the sender's address and forward to client.
                             let mut out = encode_udp_header(src);
                             out.extend_from_slice(data);
@@ -1445,14 +1485,21 @@ where
                                 continue;
                             }
                         };
-                    if let Some(dest) = target.first()
+                    if let Some(dest) = target.first().copied()
                         && let Some(payload) = data.get(consumed..)
                     {
+                        if !destinations.contains(&dest) {
+                            if destinations.len() >= MAX_UDP_DESTINATIONS
+                                && let Some(evicted) = destinations.pop_front()
+                            {
+                                debug!("UDP destination table full, forgetting {}", evicted);
+                            }
+                            destinations.push_back(dest);
+                        }
                         if let Some(stats) = self.stats.as_ref() {
                             stats.note_udp_datagram(payload.len() as u64);
                         }
-                        if let Err(e) = socket.send_to(payload, *dest).await
-                        {
+                        if let Err(e) = socket.send_to(payload, dest).await {
                             warn!("UDP forward to {} failed: {}", dest, e);
                         }
                     }
