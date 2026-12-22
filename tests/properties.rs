@@ -26,6 +26,7 @@ proptest! {
         let _ = parse_greeting(&data);
         let _ = parse_userpass(&data);
         let _ = parse_request(&data);
+        let _ = parse_request_v4(&data);
         let _ = parse_udp_header(&data);
         let _ = pretty_print_addr(&AddrType::V4, &data);
         let _ = pretty_print_addr(&AddrType::V6, &data);
@@ -44,6 +45,9 @@ proptest! {
         if let Ok((_, consumed)) = parse_request(&data) {
             prop_assert!(consumed <= data.len());
         }
+        if let Ok((_, consumed)) = parse_request_v4(&data) {
+            prop_assert!(consumed <= data.len());
+        }
         if let Ok((_, consumed)) = parse_udp_header(&data) {
             prop_assert!(consumed <= data.len());
         }
@@ -57,6 +61,13 @@ proptest! {
                 AddrType::V4 => prop_assert_eq!(req.addr.len(), 4),
                 AddrType::V6 => prop_assert_eq!(req.addr.len(), 16),
                 AddrType::Domain => prop_assert!(req.addr.len() <= 255),
+            }
+        }
+        if let Ok((req, _)) = parse_request_v4(&data) {
+            match req.addr_type {
+                AddrType::V4 => prop_assert_eq!(req.addr.len(), 4),
+                AddrType::Domain => prop_assert!(req.addr.len() <= 255),
+                AddrType::V6 => prop_assert!(false, "SOCKS4 requests are never IPv6"),
             }
         }
     }

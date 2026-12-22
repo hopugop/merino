@@ -32,6 +32,12 @@ use tokio::time::timeout;
 /// Version of socks
 const SOCKS_VERSION: u8 = 0x05;
 
+/// SOCKS4 / SOCKS4a protocol version.
+const SOCKS4_VERSION: u8 = 0x04;
+
+/// Maximum USERID / SOCKS4a domain length accepted in a version-4 request.
+const MAX_SOCKS4_FIELD: usize = 255;
+
 const RESERVED: u8 = 0x00;
 
 /// Default time budget for establishing the outbound TCP connection to the
@@ -945,7 +951,7 @@ pub(crate) async fn run_client<T>(
             // A failure the client was already told about during
             // authentication must not be answered twice.
             if !client.replied
-                && let Err(e) = SocksReply::new(code).send(&mut client.stream).await
+                && let Err(e) = client.send_error_reply(code).await
             {
                 if is_disconnect_kind(e.kind()) {
                     debug!("Client already gone, reply not sent: {:?}", e);
@@ -1147,6 +1153,38 @@ where
         Ok(())
     }
 
+    /// Answer the request with a success reply in the client's protocol.
+    ///
+    /// SOCKS4 clients get the 8-byte version-4 reply; SOCKS5 clients get the
+    /// standard reply, carrying `bound` when one was supplied.
+    async fn send_success_reply(&mut self, bound: Option<SocketAddr>) -> io::Result<()> {
+        if self.socks_version == SOCKS4_VERSION {
+            let reply = socks4_reply(ResponseCode::Success);
+            return self.stream.write_all(&reply).await;
+        }
+        match bound {
+            Some(addr) => {
+                SocksReply::with_addr(ResponseCode::Success, addr)
+                    .send(&mut self.stream)
+                    .await
+            }
+            None => {
+                SocksReply::new(ResponseCode::Success)
+                    .send(&mut self.stream)
+                    .await
+            }
+        }
+    }
+
+    /// Answer with an error reply in the protocol version the client speaks.
+    pub(crate) async fn send_error_reply(&mut self, status: ResponseCode) -> io::Result<()> {
+        if self.socks_version == SOCKS4_VERSION {
+            let reply = socks4_reply(status);
+            return self.stream.write_all(&reply).await;
+        }
+        SocksReply::new(status).send(&mut self.stream).await
+    }
+
     /// Drive a connection: negotiate (bounded by the handshake timeout) and
     /// then relay.
     ///
@@ -1194,6 +1232,23 @@ where
                 self.auth().await?;
                 // Read the request (still inside the handshake budget).
                 SOCKSReq::from_stream(&mut self.stream).await
+            }
+            SOCKS4_VERSION => {
+                // SOCKS4 has no authentication method negotiation. It is only
+                // safe to accept when NOAUTH is one of the configured methods;
+                // otherwise a version-4 client would bypass USERPASS entirely.
+                if !self.auth_methods.contains(&(AuthMethods::NoAuth as u8)) {
+                    warn!("SOCKS4 client rejected: this server requires authentication");
+                    if let Some(stats) = self.stats.as_ref() {
+                        stats.note_auth_failure();
+                    }
+                    self.replied = true;
+                    let reply = socks4_reply(ResponseCode::Failure);
+                    self.stream.write_all(&reply).await?;
+                    self.shutdown().await?;
+                    return Err(MerinoError::Socks(ResponseCode::Failure));
+                }
+                read_request_v4(&mut self.stream, header[1]).await
             }
             _ => {
                 warn!("Init: Unsupported version: SOCKS{}", self.socks_version);
@@ -1393,9 +1448,7 @@ where
 
                 trace!("Connected!");
 
-                SocksReply::new(ResponseCode::Success)
-                    .send(&mut self.stream)
-                    .await?;
+                self.send_success_reply(None).await?;
 
                 trace!("copy bidirectional");
                 match copy_bidirectional_counted(
@@ -2260,6 +2313,146 @@ pub fn parse_request(bytes: &[u8]) -> Result<(SOCKSReq, usize), MerinoError> {
     ))
 }
 
+/// Encode an 8-byte SOCKS4 reply for `status`.
+///
+/// Only GRANTED (0x5A) and REJECTED (0x5B) are produced: this proxy does not
+/// implement the RFC 1413 ident check, so the ident-specific codes never
+/// apply.
+fn socks4_reply(status: ResponseCode) -> [u8; 8] {
+    let code = match status {
+        ResponseCode::Success => 0x5A,
+        _ => 0x5B,
+    };
+    [0x00, code, 0x00, 0x00, 0, 0, 0, 0]
+}
+
+/// Parse a SOCKS4 / SOCKS4a request
+/// (`VN, CD, DSTPORT, DSTIP, USERID NUL [SOCKS4a DOMAIN NUL]`) from a slice.
+///
+/// `CD` 1 (`CONNECT`) maps to [`SockCommand::Connect`]; other commands are
+/// rejected with [`ResponseCode::CommandNotSupported`]. A `DSTIP` of
+/// `0.0.0.x` with `x != 0` marks a SOCKS4a request whose destination follows
+/// the `USERID` as a NUL-terminated domain name. Returns the request and the
+/// number of bytes consumed.
+pub fn parse_request_v4(bytes: &[u8]) -> Result<(SOCKSReq, usize), MerinoError> {
+    let [
+        version,
+        command,
+        port_hi,
+        port_lo,
+        ip0,
+        ip1,
+        ip2,
+        ip3,
+        rest @ ..,
+    ] = bytes
+    else {
+        return Err(truncated());
+    };
+    if *version != SOCKS4_VERSION {
+        return Err(MerinoError::Socks(ResponseCode::Failure));
+    }
+    let command = match *command {
+        0x01 => SockCommand::Connect,
+        _ => return Err(MerinoError::Socks(ResponseCode::CommandNotSupported)),
+    };
+    let port = u16::from_be_bytes([*port_hi, *port_lo]);
+    let ip = [*ip0, *ip1, *ip2, *ip3];
+
+    let userid_end = rest.iter().position(|&b| b == 0).ok_or_else(truncated)?;
+    if userid_end > MAX_SOCKS4_FIELD {
+        return Err(truncated());
+    }
+    let (_, tail) = take(rest, userid_end + 1)?;
+
+    if ip
+        .first_chunk::<3>()
+        .is_some_and(|prefix| *prefix == [0, 0, 0])
+        && ip.get(3).is_some_and(|last| *last != 0)
+    {
+        // SOCKS4a: the destination is a NUL-terminated domain name.
+        let domain_end = tail.iter().position(|&b| b == 0).ok_or_else(truncated)?;
+        if domain_end == 0 || domain_end > MAX_SOCKS4_FIELD {
+            return Err(truncated());
+        }
+        let (domain, rest) = take(tail, domain_end)?;
+        let (_, rest) = take(rest, 1)?;
+        return Ok((
+            SOCKSReq {
+                version: SOCKS4_VERSION,
+                command,
+                addr_type: AddrType::Domain,
+                addr: domain.to_vec(),
+                port,
+            },
+            bytes.len() - rest.len(),
+        ));
+    }
+
+    Ok((
+        SOCKSReq {
+            version: SOCKS4_VERSION,
+            command,
+            addr_type: AddrType::V4,
+            addr: ip.to_vec(),
+            port,
+        },
+        bytes.len() - tail.len(),
+    ))
+}
+
+/// Read one NUL-terminated SOCKS4 field from `stream`, returning it without
+/// the terminator.
+async fn read_socks4_field<T>(stream: &mut T, what: &str) -> Result<Vec<u8>, MerinoError>
+where
+    T: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let mut field = Vec::new();
+    loop {
+        if field.len() > MAX_SOCKS4_FIELD {
+            warn!("SOCKS4 {} exceeds {} bytes", what, MAX_SOCKS4_FIELD);
+            return Err(MerinoError::Socks(ResponseCode::Failure));
+        }
+        let mut byte = [0u8; 1];
+        stream.read_exact(&mut byte).await?;
+        if byte[0] == 0 {
+            return Ok(field);
+        }
+        field.push(byte[0]);
+    }
+}
+
+/// Read and parse a SOCKS4 / SOCKS4a request from `stream`.
+///
+/// `command` is the `CD` byte already consumed along with the version byte.
+async fn read_request_v4<T>(stream: &mut T, command: u8) -> Result<SOCKSReq, MerinoError>
+where
+    T: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let mut fixed = [0u8; 6];
+    stream.read_exact(&mut fixed).await?;
+    let mut frame = Vec::with_capacity(16);
+    frame.push(SOCKS4_VERSION);
+    frame.push(command);
+    frame.extend_from_slice(&fixed);
+
+    let userid = read_socks4_field(stream, "USERID").await?;
+    frame.extend_from_slice(&userid);
+    frame.push(0);
+
+    // `fixed` is DSTPORT(2) followed by DSTIP(4); SOCKS4a uses 0.0.0.x with
+    // a non-zero x.
+    let is_v4a = fixed.get(2..5) == Some(&[0, 0, 0]) && fixed.get(5).is_some_and(|last| *last != 0);
+    if is_v4a {
+        let domain = read_socks4_field(stream, "domain").await?;
+        frame.extend_from_slice(&domain);
+        frame.push(0);
+    }
+
+    let (req, _) = parse_request_v4(&frame)?;
+    Ok(req)
+}
+
 impl SOCKSReq {
     /// Parse a SOCKS Req from a TcpStream
     async fn from_stream<T>(stream: &mut T) -> Result<Self, MerinoError>
@@ -2448,6 +2641,76 @@ mod tests {
         assert_eq!(users.len(), 2);
         assert_eq!(users[0].username, "bob");
         assert_eq!(width, 10);
+    }
+
+    #[test]
+    fn parse_socks4_connect() {
+        let mut frame = vec![0x04, 0x01, 0x01, 0xbb, 127, 0, 0, 1];
+        frame.extend_from_slice(b"user\0");
+        let (req, consumed) = parse_request_v4(&frame).unwrap();
+        assert_eq!(consumed, frame.len());
+        assert_eq!(req.version, 0x04);
+        assert_eq!(req.command, SockCommand::Connect);
+        assert_eq!(req.addr_type, AddrType::V4);
+        assert_eq!(req.addr, vec![127, 0, 0, 1]);
+        assert_eq!(req.port, 0x01bb);
+    }
+
+    #[test]
+    fn parse_socks4a_connect() {
+        let mut frame = vec![0x04, 0x01, 0x00, 0x50, 0, 0, 0, 1];
+        frame.extend_from_slice(b"\0");
+        frame.extend_from_slice(b"example.com\0");
+        let (req, consumed) = parse_request_v4(&frame).unwrap();
+        assert_eq!(consumed, frame.len());
+        assert_eq!(req.addr_type, AddrType::Domain);
+        assert_eq!(req.addr, b"example.com".to_vec());
+        assert_eq!(req.port, 80);
+    }
+
+    #[test]
+    fn parse_socks4_rejects_malformed_frames() {
+        // Truncated fixed header.
+        assert!(parse_request_v4(&[0x04, 0x01, 0x00]).is_err());
+        // Missing USERID terminator.
+        assert!(parse_request_v4(&[0x04, 0x01, 0, 80, 127, 0, 0, 1, b'x']).is_err());
+        // SOCKS4a with no domain name.
+        assert!(parse_request_v4(&[0x04, 0x01, 0, 80, 0, 0, 0, 1, 0, 0]).is_err());
+        // SOCKS4a with an unterminated domain.
+        let mut frame = vec![0x04, 0x01, 0, 80, 0, 0, 0, 1, 0];
+        frame.extend_from_slice(b"example.com");
+        assert!(parse_request_v4(&frame).is_err());
+        // Wrong version.
+        assert!(matches!(
+            parse_request_v4(&[0x05, 0x01, 0, 80, 127, 0, 0, 1, 0]),
+            Err(MerinoError::Socks(ResponseCode::Failure))
+        ));
+        // BIND is not supported over the v4 path.
+        assert!(matches!(
+            parse_request_v4(&[0x04, 0x02, 0, 80, 127, 0, 0, 1, 0]),
+            Err(MerinoError::Socks(ResponseCode::CommandNotSupported))
+        ));
+        // Oversized USERID.
+        let mut frame = vec![0x04, 0x01, 0, 80, 127, 0, 0, 1];
+        frame.extend_from_slice(&[b'x'; 300]);
+        frame.push(0);
+        assert!(parse_request_v4(&frame).is_err());
+    }
+
+    #[test]
+    fn socks4_reply_codes() {
+        assert_eq!(
+            socks4_reply(ResponseCode::Success),
+            [0, 0x5a, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            socks4_reply(ResponseCode::Failure),
+            [0, 0x5b, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            socks4_reply(ResponseCode::ConnectionRefused),
+            [0, 0x5b, 0, 0, 0, 0, 0, 0]
+        );
     }
 
     #[test]

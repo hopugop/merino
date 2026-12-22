@@ -35,6 +35,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "parse_request_v4"
+path = "fuzz_targets/parse_request_v4.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "parse_udp_header"
 path = "fuzz_targets/parse_udp_header.rs"
 test = false

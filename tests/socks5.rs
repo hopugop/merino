@@ -1,7 +1,7 @@
 mod support;
 
 use merino::*;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 use support::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -316,11 +316,121 @@ async fn udp_first_datagram_must_come_from_control_connection_host() {
 }
 
 #[tokio::test]
+async fn socks4_connect_relays_data() {
+    let echo = spawn_echo().await;
+    let server = start_no_auth().await;
+    let mut stream = connect(server.addr).await;
+
+    let mut req = vec![0x04, 0x01];
+    req.extend_from_slice(&echo.port().to_be_bytes());
+    match echo.ip() {
+        IpAddr::V4(ip) => req.extend_from_slice(&ip.octets()),
+        IpAddr::V6(_) => panic!("echo server should be IPv4"),
+    }
+    req.extend_from_slice(b"user\0");
+    stream.write_all(&req).await.unwrap();
+
+    let mut reply = [0u8; 8];
+    timeout(IO_TIMEOUT, stream.read_exact(&mut reply))
+        .await
+        .expect("SOCKS4 reply timed out")
+        .unwrap();
+    assert_eq!(reply[0], 0x00);
+    assert_eq!(reply[1], 0x5a, "SOCKS4 CONNECT should be granted");
+
+    stream.write_all(b"socks4").await.unwrap();
+    let mut buf = [0u8; 6];
+    timeout(IO_TIMEOUT, stream.read_exact(&mut buf))
+        .await
+        .expect("relay timed out")
+        .unwrap();
+    assert_eq!(&buf, b"socks4");
+}
+
+#[tokio::test]
+async fn socks4a_domain_connect_relays_data() {
+    let echo = spawn_echo().await;
+    let server = start_no_auth().await;
+    let mut stream = connect(server.addr).await;
+
+    // 0.0.0.1 marks SOCKS4a; the domain follows the USERID.
+    let mut req = vec![0x04, 0x01];
+    req.extend_from_slice(&echo.port().to_be_bytes());
+    req.extend_from_slice(&[0, 0, 0, 1, 0]);
+    req.extend_from_slice(b"localhost\0");
+    stream.write_all(&req).await.unwrap();
+
+    let mut reply = [0u8; 8];
+    timeout(IO_TIMEOUT, stream.read_exact(&mut reply))
+        .await
+        .expect("SOCKS4a reply timed out")
+        .unwrap();
+    assert_eq!(reply[1], 0x5a, "SOCKS4a CONNECT should be granted");
+
+    stream.write_all(b"four-a").await.unwrap();
+    let mut buf = [0u8; 6];
+    timeout(IO_TIMEOUT, stream.read_exact(&mut buf))
+        .await
+        .expect("relay timed out")
+        .unwrap();
+    assert_eq!(&buf, b"four-a");
+}
+
+#[tokio::test]
+async fn socks4_is_rejected_when_noauth_is_disabled() {
+    let echo = spawn_echo().await;
+    let server = start_merino(
+        vec![AuthMethods::UserPass as u8],
+        vec![User::new("alice", "secret")],
+    )
+    .await;
+    let mut stream = connect(server.addr).await;
+
+    let mut req = vec![0x04, 0x01];
+    req.extend_from_slice(&echo.port().to_be_bytes());
+    match echo.ip() {
+        IpAddr::V4(ip) => req.extend_from_slice(&ip.octets()),
+        IpAddr::V6(_) => panic!("echo server should be IPv4"),
+    }
+    req.extend_from_slice(b"\0");
+    stream.write_all(&req).await.unwrap();
+
+    let mut reply = [0u8; 8];
+    timeout(IO_TIMEOUT, stream.read_exact(&mut reply))
+        .await
+        .expect("SOCKS4 rejection timed out")
+        .unwrap();
+    assert_eq!(reply[0], 0x00);
+    assert_eq!(reply[1], 0x5b, "USERPASS-only server must reject SOCKS4");
+}
+
+#[tokio::test]
+async fn socks4_unsupported_command_gets_rejected_reply() {
+    let server = start_no_auth().await;
+    let mut stream = connect(server.addr).await;
+
+    let mut req = vec![0x04, 0x02, 0x00, 0x50, 127, 0, 0, 1, 0];
+    req.extend_from_slice(b"user\0");
+    stream.write_all(&req).await.unwrap();
+
+    let mut reply = [0u8; 8];
+    timeout(IO_TIMEOUT, stream.read_exact(&mut reply))
+        .await
+        .expect("SOCKS4 rejection timed out")
+        .unwrap();
+    assert_eq!(reply[0], 0x00);
+    assert_eq!(
+        reply[1], 0x5b,
+        "unsupported SOCKS4 command must be rejected"
+    );
+}
+
+#[tokio::test]
 async fn unsupported_version_is_rejected() {
     let server = start_no_auth().await;
     let mut stream = connect(server.addr).await;
 
-    stream.write_all(&[0x04, 0x01, 0x00]).await.unwrap();
+    stream.write_all(&[0x06, 0x01, 0x00]).await.unwrap();
 
     let mut buf = [0u8; 1];
     let n = timeout(IO_TIMEOUT, stream.read(&mut buf))

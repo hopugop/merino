@@ -210,7 +210,7 @@ async fn unsupported_version_is_rejected() {
     let addr = start_actors_no_auth().await;
     let mut stream = connect(addr).await;
 
-    stream.write_all(&[0x04, 0x01, 0x00]).await.unwrap();
+    stream.write_all(&[0x06, 0x01, 0x00]).await.unwrap();
 
     let mut buf = [0u8; 1];
     let n = timeout(IO_TIMEOUT, stream.read(&mut buf))
@@ -218,4 +218,37 @@ async fn unsupported_version_is_rejected() {
         .expect("expected connection to close")
         .unwrap();
     assert_eq!(n, 0);
+}
+
+#[actix::test]
+async fn socks4_connect_relays_data() {
+    use std::net::IpAddr;
+
+    let echo = spawn_echo().await;
+    let addr = start_actors_no_auth().await;
+    let mut stream = connect(addr).await;
+
+    let mut req = vec![0x04, 0x01];
+    req.extend_from_slice(&echo.port().to_be_bytes());
+    match echo.ip() {
+        IpAddr::V4(ip) => req.extend_from_slice(&ip.octets()),
+        IpAddr::V6(_) => panic!("echo server should be IPv4"),
+    }
+    req.extend_from_slice(b"user\0");
+    stream.write_all(&req).await.unwrap();
+
+    let mut reply = [0u8; 8];
+    timeout(IO_TIMEOUT, stream.read_exact(&mut reply))
+        .await
+        .expect("SOCKS4 reply timed out")
+        .unwrap();
+    assert_eq!(reply[1], 0x5a, "SOCKS4 CONNECT should be granted");
+
+    stream.write_all(b"actors-v4").await.unwrap();
+    let mut buf = [0u8; 9];
+    timeout(IO_TIMEOUT, stream.read_exact(&mut buf))
+        .await
+        .expect("relay timed out")
+        .unwrap();
+    assert_eq!(&buf, b"actors-v4");
 }
