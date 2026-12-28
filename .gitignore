@@ -14,7 +14,7 @@
 
 # Local-only deploy tooling (host inventory, playbooks)
 /ansible/
-
+/.openidea/
 
 #Added by cargo
 #
