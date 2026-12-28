@@ -23,7 +23,8 @@ use merino::*;
 use serde_derive::Deserialize;
 use std::env;
 use std::error::Error;
-use std::io;
+use std::fmt::Write as _;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::net::ToSocketAddrs;
 use std::os::unix::prelude::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -31,6 +32,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const DEFAULT_SHUTDOWN_GRACE_SECS: u64 = merino::DEFAULT_SHUTDOWN_GRACE.as_secs();
+const BUILD_TIME: &str = env!("MERINO_BUILD_TIME");
+const BUILD_COMMIT: &str = env!("MERINO_COMMIT");
 
 /// Logo to be printed at when merino is run
 const LOGO: &str = r"
@@ -42,6 +45,138 @@ const LOGO: &str = r"
 
  A SOCKS5 Proxy server written in Rust
 ";
+
+fn format_utc(seconds: u64) -> String {
+    let days = (seconds / 86_400) as i64;
+    let time = seconds % 86_400;
+    let hour = time / 3_600;
+    let minute = (time % 3_600) / 60;
+    let second = time % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn build_time() -> String {
+    BUILD_TIME
+        .parse::<u64>()
+        .map(format_utc)
+        .unwrap_or_else(|_| BUILD_TIME.to_string())
+}
+
+fn running_build_id() -> String {
+    #[cfg(target_os = "linux")]
+    if let Some(id) = elf_build_id(Path::new("/proc/self/exe")) {
+        return id;
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| elf_build_id(&path))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn elf_build_id(path: &Path) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut ident = [0u8; 16];
+    file.read_exact(&mut ident).ok()?;
+    if ident.get(0..4)? != b"\x7fELF" || *ident.get(4)? != 2 || *ident.get(5)? != 1 {
+        return None;
+    }
+
+    file.seek(SeekFrom::Start(32)).ok()?;
+    let phoff = read_u64(&mut file)?;
+    file.seek(SeekFrom::Start(54)).ok()?;
+    let phentsize = u64::from(read_u16(&mut file)?);
+    let phnum = u64::from(read_u16(&mut file)?);
+    if phentsize < 56 || phnum > 4096 {
+        return None;
+    }
+
+    for index in 0..phnum {
+        let offset = phoff.checked_add(index.checked_mul(phentsize)?)?;
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut header = [0u8; 56];
+        file.read_exact(&mut header).ok()?;
+        if le_u32(&header, 0)? != 4 {
+            continue;
+        }
+        let note_offset = le_u64(&header, 8)?;
+        let note_size = le_u64(&header, 32)?;
+        if note_size > 1 << 20 {
+            continue;
+        }
+        file.seek(SeekFrom::Start(note_offset)).ok()?;
+        let mut notes = vec![0u8; usize::try_from(note_size).ok()?];
+        file.read_exact(&mut notes).ok()?;
+        if let Some(id) = gnu_build_id(&notes) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+fn gnu_build_id(notes: &[u8]) -> Option<String> {
+    let mut pos = 0usize;
+    while pos.checked_add(12)? <= notes.len() {
+        let namesz = usize::try_from(le_u32(notes, pos)?).ok()?;
+        let descsz = usize::try_from(le_u32(notes, pos.checked_add(4)?)?).ok()?;
+        let kind = le_u32(notes, pos.checked_add(8)?)?;
+        pos = pos.checked_add(12)?;
+        let name_end = pos.checked_add(namesz)?;
+        let name = notes.get(pos..name_end)?;
+        pos = align4(name_end)?;
+        let desc_end = pos.checked_add(descsz)?;
+        let desc = notes.get(pos..desc_end)?;
+        pos = align4(desc_end)?;
+        if kind == 3 && name == b"GNU\0" && !desc.is_empty() {
+            return Some(hex_bytes(desc));
+        }
+    }
+    None
+}
+
+fn align4(value: usize) -> Option<usize> {
+    value.checked_add(3).map(|aligned| aligned & !3)
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn le_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    Some(u32::from_le_bytes(bytes.get(offset..end)?.try_into().ok()?))
+}
+
+fn le_u64(bytes: &[u8], offset: usize) -> Option<u64> {
+    let end = offset.checked_add(8)?;
+    Some(u64::from_le_bytes(bytes.get(offset..end)?.try_into().ok()?))
+}
+
+fn read_u16(reader: &mut impl Read) -> Option<u16> {
+    let mut bytes = [0u8; 2];
+    reader.read_exact(&mut bytes).ok()?;
+    Some(u16::from_le_bytes(bytes))
+}
+
+fn read_u64(reader: &mut impl Read) -> Option<u64> {
+    let mut bytes = [0u8; 8];
+    reader.read_exact(&mut bytes).ok()?;
+    Some(u64::from_le_bytes(bytes))
+}
 
 #[derive(Parser, Debug)]
 #[command(version)]
@@ -513,6 +648,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             drain_connections(&stats, grace).await;
             actix::System::current().stop();
         });
+        info!(
+            "Merino ready: build time {}, build id {}, commit {}",
+            build_time(),
+            running_build_id(),
+            BUILD_COMMIT
+        );
         Ok(())
     })?;
     sys.run()?;
@@ -840,5 +981,63 @@ mod tests {
     fn resolve_stats_addr_rejects_garbage() {
         assert!(resolve_stats_addr("no-port-here").is_err());
         assert!(resolve_stats_addr(":notaport").is_err());
+    }
+
+    #[test]
+    fn format_utc_converts_known_timestamps() {
+        assert_eq!(format_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_utc(1_709_164_800), "2024-02-29T00:00:00Z");
+        assert_eq!(format_utc(1_798_477_862), "2026-12-28T17:11:02Z");
+        assert_eq!(format_utc(951_782_400), "2000-02-29T00:00:00Z");
+    }
+
+    #[test]
+    fn gnu_build_id_extracts_matching_note() {
+        let mut notes = Vec::new();
+        notes.extend_from_slice(&4u32.to_le_bytes());
+        notes.extend_from_slice(&3u32.to_le_bytes());
+        notes.extend_from_slice(&3u32.to_le_bytes());
+        notes.extend_from_slice(b"XYZ\0");
+        notes.extend_from_slice(&[1, 2, 3]);
+        notes.push(0);
+        notes.extend_from_slice(&4u32.to_le_bytes());
+        notes.extend_from_slice(&4u32.to_le_bytes());
+        notes.extend_from_slice(&3u32.to_le_bytes());
+        notes.extend_from_slice(b"GNU\0");
+        notes.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(gnu_build_id(&notes), Some("deadbeef".to_string()));
+        assert_eq!(gnu_build_id(&[]), None);
+    }
+
+    #[test]
+    fn elf_build_id_reads_a_note_segment() {
+        let notes = {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&4u32.to_le_bytes());
+            bytes.extend_from_slice(&2u32.to_le_bytes());
+            bytes.extend_from_slice(&3u32.to_le_bytes());
+            bytes.extend_from_slice(b"GNU\0");
+            bytes.extend_from_slice(&[0xca, 0xfe]);
+            bytes.extend_from_slice(&[0, 0]);
+            bytes
+        };
+        let path = std::env::temp_dir().join(format!("merino-test-{}-elf", std::process::id()));
+        let mut elf = vec![0u8; 128];
+        elf[..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        elf[64..68].copy_from_slice(&4u32.to_le_bytes());
+        elf[72..80].copy_from_slice(&128u64.to_le_bytes());
+        elf[96..104].copy_from_slice(&(notes.len() as u64).to_le_bytes());
+        elf.extend_from_slice(&notes);
+        std::fs::write(&path, &elf).unwrap();
+        assert_eq!(elf_build_id(&path), Some("cafe".to_string()));
+
+        std::fs::write(&path, b"not an elf").unwrap();
+        assert_eq!(elf_build_id(&path), None);
+        let _ = std::fs::remove_file(&path);
     }
 }

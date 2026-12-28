@@ -64,6 +64,25 @@ async fn wait_until_listening(child: &mut Child) -> (SocketAddr, Vec<String>) {
     }
 }
 
+async fn wait_for_log_line(child: &mut Child, needle: &str) -> String {
+    let stderr = child.stderr.as_mut().expect("stderr not piped");
+    let mut lines = BufReader::new(stderr).lines();
+    let deadline = tokio::time::Instant::now() + START_TIMEOUT;
+    loop {
+        let line = timeout(
+            deadline.saturating_duration_since(tokio::time::Instant::now()),
+            lines.next_line(),
+        )
+        .await
+        .expect("merino did not log the expected line in time")
+        .expect("stderr read failed")
+        .expect("stderr closed before merino logged the expected line");
+        if line.contains(needle) {
+            return line;
+        }
+    }
+}
+
 async fn greet_noauth(addr: SocketAddr) {
     let mut stream = timeout(START_TIMEOUT, tokio::net::TcpStream::connect(addr))
         .await
@@ -241,6 +260,45 @@ async fn noauth_binary_starts_serves_and_stops() {
     );
 
     greet_noauth(addr).await;
+    terminate(&mut child).await;
+}
+
+#[tokio::test]
+async fn startup_logs_ready_message_with_build_info() {
+    let mut child = spawn(&["--port", "0", "--no-auth"], Some("merino=info"));
+    let ready = wait_for_log_line(&mut child, "Merino ready").await;
+    let body = ready
+        .split("Merino ready: ")
+        .nth(1)
+        .expect("ready message missing payload");
+    let parts: Vec<&str> = body.split(", ").collect();
+    assert_eq!(parts.len(), 3, "unexpected ready message: {ready}");
+
+    let time = parts[0]
+        .strip_prefix("build time ")
+        .expect("missing build time label");
+    assert_eq!(time.len(), 20, "unexpected build time: {time}");
+    assert!(time.ends_with('Z'), "build time should be UTC: {time}");
+    assert!(time.contains('T'), "build time should be ISO 8601: {time}");
+
+    let id = parts[1]
+        .strip_prefix("build id ")
+        .expect("missing build id label");
+    assert!(!id.is_empty() && id != "unknown", "missing build id: {id}");
+    assert!(
+        id.chars().all(|c| c.is_ascii_hexdigit()),
+        "unexpected build id: {id}"
+    );
+
+    let commit = parts[2]
+        .strip_prefix("commit ")
+        .expect("missing commit label");
+    assert_eq!(commit.len(), 7, "commit should be short form: {commit}");
+    assert!(
+        commit.chars().all(|c| c.is_ascii_hexdigit()),
+        "unexpected commit: {commit}"
+    );
+
     terminate(&mut child).await;
 }
 

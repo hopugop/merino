@@ -8,9 +8,10 @@ RUN apk add --no-cache build-base
 # published images actually contain the instructions their platform allows.
 ARG TARGETARCH
 ARG TARGETVARIANT
+ARG MERINO_BUILD_COMMIT=unknown
 
 WORKDIR /app/
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY src/ src/
 COPY benches/ benches/
 
