@@ -64,9 +64,9 @@ async fn wait_until_listening(child: &mut Child) -> (SocketAddr, Vec<String>) {
     }
 }
 
-async fn wait_for_log_line(child: &mut Child, needle: &str) -> String {
-    let stderr = child.stderr.as_mut().expect("stderr not piped");
-    let mut lines = BufReader::new(stderr).lines();
+async fn wait_for_stdout_line(child: &mut Child, needle: &str) -> String {
+    let stdout = child.stdout.as_mut().expect("stdout not piped");
+    let mut lines = BufReader::new(stdout).lines();
     let deadline = tokio::time::Instant::now() + START_TIMEOUT;
     loop {
         let line = timeout(
@@ -74,9 +74,9 @@ async fn wait_for_log_line(child: &mut Child, needle: &str) -> String {
             lines.next_line(),
         )
         .await
-        .expect("merino did not log the expected line in time")
-        .expect("stderr read failed")
-        .expect("stderr closed before merino logged the expected line");
+        .expect("merino did not print the expected line in time")
+        .expect("stdout read failed")
+        .expect("stdout closed before merino printed the expected line");
         if line.contains(needle) {
             return line;
         }
@@ -264,9 +264,17 @@ async fn noauth_binary_starts_serves_and_stops() {
 }
 
 #[tokio::test]
-async fn startup_logs_ready_message_with_build_info() {
-    let mut child = spawn(&["--port", "0", "--no-auth"], Some("merino=info"));
-    let ready = wait_for_log_line(&mut child, "Merino ready").await;
+async fn startup_prints_ready_message_with_build_info() {
+    let mut command = Command::new(BIN);
+    command
+        .args(["--port", "0", "--no-auth"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .env("RUST_LOG", "merino=warn")
+        .kill_on_drop(true);
+    let mut child = command.spawn().expect("failed to spawn merino");
+    let ready = wait_for_stdout_line(&mut child, "Merino ready").await;
     let body = ready
         .split("Merino ready: ")
         .nth(1)

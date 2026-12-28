@@ -648,7 +648,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             drain_connections(&stats, grace).await;
             actix::System::current().stop();
         });
-        info!(
+        println!(
             "Merino ready: build time {}, build id {}, commit {}",
             build_time(),
             running_build_id(),
